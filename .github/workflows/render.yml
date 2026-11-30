@@ -1,0 +1,115 @@
+name: Render video
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths-ignore: ["**.md"]
+
+permissions:
+  contents: write
+
+env:
+  CHUNK_SIZE: 198
+
+jobs:
+  render:
+    name: Render part ${{ matrix.chunk }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Unpack project (if you uploaded the ZIP)
+        run: |
+          if [ -f moon-distance-remotion.zip ]; then
+            unzip -q -o moon-distance-remotion.zip -d _p
+            echo "DIR=_p/moon-distance-video" >> "$GITHUB_ENV"
+          else
+            echo "DIR=." >> "$GITHUB_ENV"
+          fi
+      - name: System libraries for Chrome
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libgbm-dev libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+      - name: Install
+        run: |
+          cd "$DIR"
+          npm ci || npm install
+          npx remotion browser ensure
+      - name: Render frames
+        run: |
+          cd "$DIR"
+          START=$(( ${{ matrix.chunk }} * CHUNK_SIZE ))
+          END=$(( START + CHUNK_SIZE - 1 ))
+          mkdir -p out/chunks
+          npx remotion render src/index.ts Main "out/chunks/part-$(printf '%02d' ${{ matrix.chunk }}).mp4" \
+            --frames=$START-$END --muted --codec=h264 --crf=16 --pixel-format=yuv420p \
+            --gl=swangle --concurrency=2 --timeout=900000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.chunk }}
+          path: ${{ env.DIR }}/out/chunks/*.mp4
+          retention-days: 3
+
+  assemble:
+    name: Join parts + audio
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Unpack project (if you uploaded the ZIP)
+        run: |
+          if [ -f moon-distance-remotion.zip ]; then
+            unzip -q -o moon-distance-remotion.zip -d _p
+            echo "DIR=_p/moon-distance-video" >> "$GITHUB_ENV"
+          else
+            echo "DIR=." >> "$GITHUB_ENV"
+          fi
+      - name: Use voiceover.mp3 from repo root (optional)
+        run: |
+          if [ -f voiceover.mp3 ]; then cp voiceover.mp3 "$DIR/public/voiceover.mp3"; echo "voiceover found"; fi
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Check all 20 parts exist
+        run: |
+          ls -l parts
+          test "$(ls parts/part-*.mp4 | wc -l)" -eq 20
+      - name: Join video parts (re-encode = no seams)
+        run: |
+          cd parts
+          for f in part-*.mp4; do echo "file '$f'"; done | sort > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt \
+            -c:v libx264 -crf 16 -preset medium -pix_fmt yuv420p -r 30 -movflags +faststart ../video-only.mp4
+      - name: Build audio (SFX + your voiceover.mp3 if present)
+        run: |
+          cd "$DIR"
+          node scripts/mix-audio.mjs
+          cp out/audio.m4a "$GITHUB_WORKSPACE/audio.m4a"
+      - name: Final MP4
+        run: |
+          ffmpeg -y -v error -i video-only.mp4 -i audio.m4a -c:v copy -c:a copy -shortest -movflags +faststart moon-video.mp4
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 moon-video.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moon-video-mp4
+          path: moon-video.mp4
+          retention-days: 14
+      - name: Publish as a Release (easy to download on phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "video-${{ github.run_number }}" moon-video.mp4 --title "Moon video #${{ github.run_number }}" --notes "Final MP4" || true
